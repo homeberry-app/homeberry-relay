@@ -1,3 +1,8 @@
+> [!WARNING]
+> **Superseded by [`homeberry-sync`](https://github.com/homeberry-app/homeberry-sync).**
+>
+> This repository has been archived. All active development for Homeberry's end-to-end encrypted sync protocol, CRDT engine, zero-knowledge relay, and live `PresenceHub` now lives in **[homeberry-app/homeberry-sync](https://github.com/homeberry-app/homeberry-sync)**.
+
 # Homeberry Relay
 
 Open-source (MIT) standalone Rust transport for **Homeberry**. Independently buildable with Cargo — no Homeberry application source, accounts, document engine, or private dependencies are required.
