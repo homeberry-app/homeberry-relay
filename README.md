@@ -5,13 +5,54 @@
 
 # Homeberry Relay
 
-Open-source (MIT) standalone Rust transport for **Homeberry**. Independently buildable with Cargo — no Homeberry application source, accounts, document engine, or private dependencies are required.
+Open-source (MIT) zero-knowledge TLS 1.3 rendezvous relay for **Homeberry Hub**. Independently buildable with Cargo — no Homeberry application source, accounts, document engine, or private dependencies are required.
 
-The relay connects an outbound household **Homeberry Hub** connector to an authorized Homeberry client. Homeberry runs its existing pinned Hub TLS session inside this stream. The relay terminates the **outer** TLS connection but cannot decrypt the inner household session. The household Hub remains responsible for authorization, encrypted storage, and durable receipts.
+Homeberry Relay connects an outbound household **Homeberry Hub** connector to an authorized Homeberry client over raw TCP + outer TLS 1.3 (`PRLY0001`). Homeberry runs its existing certificate-pinned Hub TLS session **inside** this stream, and all notes/backups are end-to-end encrypted inside that. The relay never holds decryption keys, never terminates inner Hub TLS, and stores only opaque route IDs and SHA-256 token hashes.
 
 > **Compatibility note:** The compiled binary and Cargo package retain the `prism-relay` identifier for wire and operational compatibility.
 
-## Build and verify
+## Deploy on Railway (Managed or Self-Hosted)
+
+Homeberry Relay is built to run on Railway out of the box with `serve-managed`:
+
+1. Create a Railway service from this repository (uses [`Dockerfile`](Dockerfile) and [`railway.json`](railway.json)).
+2. Attach a persistent **Volume** mounted at `/data` (stores auto-generated TLS identity and hash-only `routes.json`).
+3. Enable a **Public Domain** on HTTP port `8080` (serves `/health` and `/v1/routes` enrollment) and a **TCP Proxy** on port `8443` (serves raw `PRLY0001` TLS 1.3 streams). Railway automatically injects `RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT`.
+4. Optional environment variables:
+   - `RELAY_ENROLLMENT_TOKEN` — require a bearer token on `POST /v1/routes` (recommended for private self-hosted relays).
+   - `RELAY_ADMIN_TOKEN` — bearer token allowed to revoke any route via `DELETE /v1/routes/{id}`.
+   - `RELAY_PUBLIC_HOST` / `RELAY_PUBLIC_PORT` — override public host/port (defaults to `RAILWAY_TCP_PROXY_DOMAIN` / `RAILWAY_TCP_PROXY_PORT`).
+   - `RELAY_TLS_CERT` / `RELAY_TLS_KEY` — optional custom PEM certificate/key (if omitted, `homeberry-relay` auto-generates a persistent ECDSA leaf certificate for `RELAY_PUBLIC_HOST` and returns it to enrolling Hubs for exact pinning).
+   - `RELAY_MAX_ROUTES` (default `4096`), `RELAY_MAX_CONNECTIONS` (default `4096`).
+
+Paste your relay's HTTPS URL (and optional enrollment token) directly into **Homeberry Hub → Settings → Remote Access**.
+
+## Self-Host with Docker
+
+```sh
+docker build -t homeberry-relay .
+docker run -d --name homeberry-relay \
+  -p 8080:8080 -p 8443:8443 \
+  -v homeberry-relay-data:/data \
+  -e RELAY_PUBLIC_HOST=relay.example.com \
+  -e RELAY_PUBLIC_PORT=8443 \
+  -e RELAY_ENROLLMENT_TOKEN=choose-a-strong-secret \
+  homeberry-relay
+```
+
+## Static-Config Mode (Classic CLI)
+
+One executable still supports static file configuration with zero HTTP API:
+
+```sh
+prism-relay serve /absolute/path/server.json
+prism-relay connect /absolute/path/connector.json
+prism-relay bridge /absolute/path/client.json
+```
+
+See [`PROTOCOL.md`](PROTOCOL.md) and [`SECURITY.md`](SECURITY.md) for the wire specification, bounds, and threat model.
+
+## Build and Verify
 
 ```sh
 cargo build --release --locked
@@ -20,56 +61,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Tests use disposable certificates and loopback sockets, covering route isolation, invalid credentials, certificate validation, reconnect, rotation, and bounded resource use.
-
-## Run
-
-One executable provides three operations:
-
-```sh
-prism-relay serve /absolute/path/server.json
-prism-relay connect /absolute/path/connector.json
-prism-relay bridge /absolute/path/client.json
-```
-
-Configuration files must be regular files, at most 64 KiB, with no group/other permissions on Unix (`chmod 600`). Unknown fields fail closed. Protect TLS private keys similarly. Resolve relative certificate paths from the process working directory; absolute paths are recommended.
-
-Server configuration fields:
-
-```json
-{
-  "listen": "0.0.0.0:8443",
-  "certificate": "/etc/prism-relay/fullchain.pem",
-  "private_key": "/etc/prism-relay/private-key.pem",
-  "routes": [{
-    "id": "<32 random bytes encoded as 64 lowercase hex characters>",
-    "hub_token_sha256": "<SHA-256 of raw 32-byte Hub role token, lowercase hex>",
-    "client_token_sha256": "<SHA-256 of separate raw 32-byte client role token, lowercase hex>"
-  }]
-}
-```
-
-Connector/client configuration fields:
-
-```json
-{
-  "relay": "relay.example.com:8443",
-  "server_name": "relay.example.com",
-  "ca_certificate": null,
-  "route": "<same route identifier>",
-  "token": "<raw role token encoded as 64 lowercase hex characters>",
-  "local": "127.0.0.1:8789"
-}
-```
-
-Generate route IDs and each role token separately using a cryptographically secure random generator. Hash decoded token bytes, not their textual hex representation. Provision credentials through a trusted channel; never commit generated configuration. These tokens are separate from household encryption keys and Hub vault credentials.
-
-`connect` maintains four outbound TLS connections and connects only to its configured loopback TCP target. It needs no inbound household firewall rule. `bridge` is a development client: `local` is its loopback listening address; it uses the client role token. Connect a TLS client with the **original Hub hostname and certificate validation** through that port. Neither operation may target/bind a non-loopback local address. `ca_certificate` optionally supplies trusted PEM roots for self-hosting; hostname and validity checks still apply. Otherwise public WebPKI roots are used.
-
-Deploy behind TCP forwarding, not an HTTP reverse proxy. The process owns outer TLS; a load balancer must preserve TCP bytes. One instance holds all pending routes; multiple replicas require deliberate connection affinity. Restart to apply route/token changes; existing streams close.
-
-## Protocol, security & infrastructure boundaries
-
-- Managed Terraform belongs in the separate private [`homeberry-app/homeberry-infra`](https://github.com/homeberry-app/homeberry-infra) repository. This service has no dependency on AWS or Homeberry-operated infrastructure.
-- See [`PROTOCOL.md`](PROTOCOL.md) and [`SECURITY.md`](SECURITY.md).
-- Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE).

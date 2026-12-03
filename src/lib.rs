@@ -1,15 +1,17 @@
+pub mod managed;
+
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     io,
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -46,11 +48,14 @@ pub fn hex32(value: &str) -> Result<[u8; 32]> {
     }
     Ok(bytes)
 }
+pub fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 pub fn token_hash(token: &[u8; 32]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     pub id: String,
@@ -65,7 +70,7 @@ pub struct ServerSettings {
     pub private_key: String,
     pub routes: Vec<RouteConfig>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerSettings {
     pub relay: String,
@@ -113,6 +118,22 @@ pub fn client_tls(ca: Option<&str>) -> Result<Arc<ClientConfig>> {
             .with_no_client_auth(),
     ))
 }
+pub fn client_tls_from_pem(ca_pem: Option<&str>) -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    if let Some(pem) = ca_pem {
+        let mut cursor = io::Cursor::new(pem.as_bytes());
+        for cert in CertificateDer::pem_reader_iter(&mut cursor) {
+            roots.add(cert?)?;
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    Ok(Arc::new(
+        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
 
 #[derive(Clone)]
 pub struct Limits {
@@ -123,6 +144,7 @@ pub struct Limits {
     pub connections: usize,
     pub per_route: usize,
     pub bytes_per_direction: u64,
+    pub admissions_per_second: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -134,9 +156,30 @@ impl Default for Limits {
             connections: 128,
             per_route: 8,
             bytes_per_direction: 128 * 1024 * 1024,
+            admissions_per_second: 64,
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteError {
+    Invalid,
+    Duplicate,
+    CapacityReached,
+    Unauthorized,
+}
+impl std::fmt::Display for RouteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => write!(f, "invalid route configuration"),
+            Self::Duplicate => write!(f, "route already exists"),
+            Self::CapacityReached => write!(f, "relay route capacity reached"),
+            Self::Unauthorized => write!(f, "unauthorized route operation"),
+        }
+    }
+}
+impl std::error::Error for RouteError {}
+
 struct Peer {
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     _slot: OwnedSemaphorePermit,
@@ -148,7 +191,8 @@ struct Route {
     waiting: Mutex<VecDeque<oneshot::Sender<Peer>>>,
 }
 pub struct Relay {
-    routes: HashMap<[u8; 32], Arc<Route>>,
+    routes: RwLock<HashMap<[u8; 32], Arc<Route>>>,
+    max_routes: usize,
     slots: Arc<Semaphore>,
     limits: Limits,
 }
@@ -162,8 +206,25 @@ impl Relay {
         {
             return Err(fail("invalid relay bounds").into());
         }
+        Self::new_dynamic(routes, limits, 64)
+    }
+
+    pub fn new_dynamic(
+        initial_routes: Vec<RouteConfig>,
+        limits: Limits,
+        max_routes: usize,
+    ) -> Result<Arc<Self>> {
+        if max_routes == 0
+            || initial_routes.len() > max_routes
+            || limits.connections == 0
+            || limits.per_route == 0
+            || limits.bytes_per_direction == 0
+            || limits.admissions_per_second == 0
+        {
+            return Err(fail("invalid relay bounds").into());
+        }
         let mut entries = HashMap::new();
-        for c in routes {
+        for c in initial_routes {
             let route = Route {
                 hub_hash: hex32(&c.hub_token_sha256)?,
                 client_hash: hex32(&c.client_token_sha256)?,
@@ -177,11 +238,80 @@ impl Relay {
             }
         }
         Ok(Arc::new(Self {
-            routes: entries,
+            routes: RwLock::new(entries),
+            max_routes,
             slots: Arc::new(Semaphore::new(limits.connections)),
             limits,
         }))
     }
+
+    pub fn register_route(&self, config: RouteConfig) -> std::result::Result<(), RouteError> {
+        let id = hex32(&config.id).map_err(|_| RouteError::Invalid)?;
+        let hub_hash = hex32(&config.hub_token_sha256).map_err(|_| RouteError::Invalid)?;
+        let client_hash = hex32(&config.client_token_sha256).map_err(|_| RouteError::Invalid)?;
+        if hub_hash == client_hash {
+            return Err(RouteError::Invalid);
+        }
+        let mut guard = self.routes.write().unwrap();
+        if guard.contains_key(&id) {
+            return Err(RouteError::Duplicate);
+        }
+        if guard.len() >= self.max_routes {
+            return Err(RouteError::CapacityReached);
+        }
+        guard.insert(
+            id,
+            Arc::new(Route {
+                hub_hash,
+                client_hash,
+                slots: Arc::new(Semaphore::new(self.limits.per_route)),
+                waiting: Mutex::new(VecDeque::new()),
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn revoke_route(
+        &self,
+        id: &[u8; 32],
+        hub_token: Option<&[u8; 32]>,
+        is_admin: bool,
+    ) -> std::result::Result<bool, RouteError> {
+        let mut guard = self.routes.write().unwrap();
+        let Some(existing) = guard.get(id) else {
+            return Ok(false);
+        };
+        if !is_admin {
+            let Some(token) = hub_token else {
+                return Err(RouteError::Unauthorized);
+            };
+            let hash = token_hash(token);
+            if !bool::from(hash.ct_eq(&existing.hub_hash)) {
+                return Err(RouteError::Unauthorized);
+            }
+        }
+        guard.remove(id);
+        Ok(true)
+    }
+
+    pub fn route_count(&self) -> usize {
+        self.routes.read().unwrap().len()
+    }
+
+    pub fn snapshot_routes(&self) -> Vec<RouteConfig> {
+        let guard = self.routes.read().unwrap();
+        let mut out: Vec<_> = guard
+            .iter()
+            .map(|(id, route)| RouteConfig {
+                id: encode_hex(id),
+                hub_token_sha256: encode_hex(&route.hub_hash),
+                client_token_sha256: encode_hex(&route.client_hash),
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
@@ -197,7 +327,7 @@ impl Relay {
                     let (socket, _) = item?;
                     if window.elapsed() >= Duration::from_secs(1) { window = Instant::now(); admitted = 0; }
                     // Bound TLS work as well as active sockets. No unbounded per-IP map.
-                    if admitted >= 64 { drop(socket); continue; }
+                    if admitted >= self.limits.admissions_per_second { drop(socket); continue; }
                     let Ok(slot) = self.slots.clone().try_acquire_owned() else { drop(socket); continue; };
                     admitted += 1;
                     let relay = self.clone(); let acceptor = acceptor.clone();
@@ -226,7 +356,7 @@ impl Relay {
         let id: [u8; 32] = header[9..41].try_into()?;
         let token: [u8; 32] = header[41..].try_into()?;
         let hash = token_hash(&token);
-        let Some(route) = self.routes.get(&id).cloned() else {
+        let Some(route) = self.routes.read().unwrap().get(&id).cloned() else {
             return Err(fail("unauthorized").into());
         };
         let expected = if header[8] == HUB {
